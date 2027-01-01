@@ -23,6 +23,8 @@ import os
 import re
 import signal
 import sys
+import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +43,9 @@ MAX_ACTION_ROUNDS = 3
 
 # Upper bound on one capture, used to size the follow-up wait.
 MAX_RECORDING_SECONDS = 30.0
+
+# How long quitting may wait for a thread that is still busy.
+EXIT_GRACE_SECONDS = 5.0
 
 # How many follow-ups one activation may chain before you press the hotkey
 # again. Stops a room with a television in it from talking to itself forever.
@@ -865,6 +870,22 @@ async def _async_main(settings, app) -> None:
         log.info("NixOrb stopped")
 
 
+def _exit_within(seconds: float) -> None:
+    """End the process even if some thread never finishes.
+
+    Loading a model or reading in a prompt cannot be interrupted, and the
+    event loop waits for its threads before it closes. Everything has been
+    shut down by the time this is called, so nothing is lost.
+    """
+    def _force() -> None:
+        time.sleep(seconds)
+        log.info("Something is still busy — exiting anyway")
+        logging.shutdown()
+        os._exit(0)
+
+    threading.Thread(target=_force, daemon=True, name="exit-backstop").start()
+
+
 def main() -> int:
     """Entry point — initializes Qt and starts the async loop."""
     logging.basicConfig(
@@ -961,7 +982,10 @@ def main() -> int:
     status = 0
     try:
         with loop:
-            loop.run_until_complete(_async_main(settings, app))
+            try:
+                loop.run_until_complete(_async_main(settings, app))
+            finally:
+                _exit_within(EXIT_GRACE_SECONDS)
     except KeyboardInterrupt:
         log.info("KeyboardInterrupt — shutting down")
     except Exception as exc:

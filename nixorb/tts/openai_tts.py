@@ -7,9 +7,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
-import sounddevice as sd
 
 from nixorb.core.event_bus import Event, bus
+from nixorb.tts.playback import play
 
 if TYPE_CHECKING:
     from nixorb.settings import Settings
@@ -29,13 +29,15 @@ class OpenAITTS:
         self._voice  = voice if voice.isalpha() else "alloy"
         #: Why the last speak() produced nothing, or "" if it was fine.
         self.last_error: str = ""
+        self._stopped = False
 
     def stop(self) -> None:
         """Cut playback off mid-sentence (barge-in)."""
-        sd.stop()
+        self._stopped = True
 
     async def speak(self, text: str) -> None:
         self.last_error = ""
+        self._stopped = False
         await bus.emit(Event.TTS_START, source="OpenAITTS")
         try:
             pcm_bytes = await self._synthesise(text)
@@ -79,5 +81,4 @@ class OpenAITTS:
 
     def _play_pcm(self, pcm: bytes) -> None:
         arr = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32_768.0
-        sd.play(arr, samplerate=self.SAMPLE_RATE, blocking=True)
-        sd.wait()
+        play(arr, self.SAMPLE_RATE, lambda: self._stopped)

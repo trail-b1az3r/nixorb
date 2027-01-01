@@ -24,6 +24,7 @@ import numpy as np
 
 from nixorb import hf
 from nixorb.core.event_bus import Event, bus
+from nixorb.tts.playback import play
 
 if TYPE_CHECKING:
     from nixorb.settings import Settings
@@ -115,12 +116,6 @@ class HuggingFaceTTS:
     def stop(self) -> None:
         """Cut playback off mid-sentence (barge-in)."""
         self._stopped = True
-        try:
-            import sounddevice as sd
-
-            sd.stop()
-        except Exception:
-            pass
 
     @property
     def available(self) -> bool:
@@ -269,14 +264,11 @@ class HuggingFaceTTS:
         if self._stopped:
             return
         try:
-            import sounddevice as sd
-
             samples = np.asarray(audio, dtype=np.float32).squeeze()
             peak = float(np.max(np.abs(samples))) if samples.size else 0.0
             if peak > 1.0:
                 samples = samples / peak  # some vocoders return unnormalised audio
-            sd.play(samples * self._volume, samplerate=int(rate))
-            sd.wait()
+            play(samples * self._volume, int(rate), lambda: self._stopped)
         except Exception as exc:
             log.error("TTS: playback failed: %s", exc)
 

@@ -12,13 +12,14 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
-import sounddevice as sd
 
 from nixorb.core.event_bus import Event, bus
+from nixorb.tts.playback import play
 
 if TYPE_CHECKING:
     from nixorb.settings import Settings
@@ -41,10 +42,11 @@ class GladosTTS:
         self._loaded   = False
         #: Why the last speak() produced nothing, or "" if it was fine.
         self.last_error: str = ""
+        self._stopped = False
 
     def stop(self) -> None:
         """Cut playback off mid-sentence (barge-in)."""
-        sd.stop()
+        self._stopped = True
 
     def _load(self) -> tuple[str, Any]:
         try:
@@ -65,6 +67,7 @@ class GladosTTS:
 
     async def speak(self, text: str) -> None:
         self.last_error = ""
+        self._stopped = False
         await bus.emit(Event.TTS_START, source="GladosTTS")
         loop = asyncio.get_running_loop()
         try:
@@ -77,7 +80,9 @@ class GladosTTS:
                 await bus.emit(
                     Event.TTS_AUDIO_CHUNK, data={"pcm": pcm}, source="GladosTTS"
                 )
-                await loop.run_in_executor(None, _play, pcm)
+                await loop.run_in_executor(
+                    None, _play, pcm, lambda: self._stopped
+                )
         except Exception as exc:
             self.last_error = str(exc)
             log.exception("GladosTTS synthesis failed")
@@ -158,7 +163,8 @@ def _synthesise_speecht5(pipe: Any, text: str) -> bytes | None:
     return (arr * 32767).astype(np.int16).tobytes()
 
 
-def _play(pcm: bytes, sr: int = 16000) -> None:
+def _play(
+    pcm: bytes, should_stop: Callable[[], bool], sr: int = 16000
+) -> None:
     arr = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
-    sd.play(arr, samplerate=sr, blocking=True)
-    sd.wait()
+    play(arr, sr, should_stop)

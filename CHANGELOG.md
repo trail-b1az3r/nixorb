@@ -49,6 +49,11 @@ what that turned up.
 - **Turns that ended in silence.** If the model finishes on a command or on
   nothing at all, NixOrb says how it went.
 
+- **Interrupting it, or quitting while it spoke, could hang.** Stopping the
+  sound from one thread while another waited on it blocked both. After
+  `nixorb quit` that left a process holding the model in memory. Quitting
+  now also completes when something is still busy.
+
 - **Streaming Nemotron ignored `microphone_name`** and could record the
   speakers instead of the microphone.
 

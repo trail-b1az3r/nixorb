@@ -31,6 +31,7 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from nixorb.core.event_bus import Event, bus
+from nixorb.tts.playback import play
 
 if TYPE_CHECKING:
     from nixorb.settings import Settings
@@ -108,12 +109,6 @@ class KokoroTTS:
 
     def stop(self) -> None:
         self._stopped = True
-        try:
-            import sounddevice as sd
-
-            sd.stop()
-        except Exception:
-            pass
 
     # ── loading ──────────────────────────────────────────────────── #
 
@@ -195,11 +190,8 @@ class KokoroTTS:
             await bus.emit(Event.TTS_DONE, source="KokoroTTS")
 
     def _play(self, audio: np.ndarray, rate: int) -> None:
-        import sounddevice as sd
-
-        volume = float(getattr(self._settings, "tts_volume", 1.0) or 1.0)
-        sd.play(audio * volume, samplerate=rate, blocking=True)
-        sd.wait()
+        volume = float(getattr(self._settings, "tts_volume", 1.0))
+        play(audio * volume, rate, lambda: self._stopped)
 
     async def synthesize_to_file(self, text: str, output_path: Path) -> bool:
         try:

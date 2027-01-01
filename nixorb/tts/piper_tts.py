@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING
 import numpy as np
 
 from nixorb.core.event_bus import Event, bus
+from nixorb.tts.playback import play
 
 if TYPE_CHECKING:
     from nixorb.settings import Settings
@@ -129,12 +130,6 @@ class PiperTTS:
     def stop(self) -> None:
         """Cut playback off mid-sentence (barge-in)."""
         self._stopped = True
-        try:
-            import sounddevice as sd
-
-            sd.stop()
-        except Exception:
-            pass
 
     def _find_voice_model(self) -> Path | None:
         """Find the Piper voice model file."""
@@ -331,8 +326,6 @@ class PiperTTS:
         if self._stopped:
             return
         try:
-            import sounddevice as sd
-
             # Convert bytes to numpy array
             audio: np.ndarray = (
                 np.frombuffer(data, dtype=np.int16).astype(np.float32) / 32768.0
@@ -345,8 +338,7 @@ class PiperTTS:
             audio = audio * self._volume
 
             # Play
-            sd.play(audio, samplerate=sample_rate)
-            sd.wait()
+            play(audio, sample_rate, lambda: self._stopped)
 
         except Exception as exc:
             log.error("TTS: PCM playback error: %s", exc)

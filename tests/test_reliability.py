@@ -580,3 +580,67 @@ class TestNeverSilent:
         results = await executor.handle_llm_output("<ACTION>start_service</ACTION>")
         assert not results[0].approved
         executor.plugins.dispatch.assert_not_awaited()
+
+
+class TestPlayback:
+    """Interrupting used to deadlock the player against `sounddevice.stop()`."""
+
+    @pytest.fixture
+    def stream(self, monkeypatch):
+        calls: list = []
+
+        class _Stream:
+            def __init__(self, **kwargs):
+                calls.append(("open", kwargs["channels"], kwargs["samplerate"]))
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                calls.append("close")
+
+            def write(self, block):
+                calls.append(len(block))
+
+            def abort(self):
+                calls.append("abort")
+
+        module = types.ModuleType("sounddevice")
+        module.OutputStream = _Stream  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "sounddevice", module)
+        return calls
+
+    def test_everything_is_played(self, stream):
+        from nixorb.tts.playback import play
+
+        play(np.zeros(1100), 1000, lambda: False)
+        assert stream[0] == ("open", 1, 1000) and stream[-1] == "close"
+        assert sum(c for c in stream if isinstance(c, int)) == 1100
+        assert "abort" not in stream
+
+    def test_an_interruption_is_noticed_between_blocks(self, stream):
+        from nixorb.tts.playback import play
+
+        play(np.zeros((5000, 2)), 1000, lambda: len(stream) > 3)
+        assert stream == [("open", 2, 1000), 50, 50, 50, "abort", "close"]
+
+    def test_no_voice_goes_around_it(self):
+        from pathlib import Path
+
+        import nixorb.tts
+
+        for path in Path(nixorb.tts.__file__).parent.glob("*.py"):
+            source = path.read_text()
+            assert "sd.play(" not in source and "sd.stop()" not in source, path.name
+
+
+def test_quitting_does_not_wait_for_a_stuck_thread():
+    import subprocess
+
+    code = (
+        "import threading, time\n"
+        "from nixorb.main import _exit_within\n"
+        "threading.Thread(target=time.sleep, args=(60,)).start()\n"
+        "_exit_within(0.2)\n"
+    )
+    assert subprocess.run([sys.executable, "-c", code], timeout=20).returncode == 0
