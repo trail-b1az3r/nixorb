@@ -7,8 +7,9 @@ architecture the bundled llama.cpp predates does exactly this, and so does
 a first run with nothing downloaded.
 
 `llm_backend = "auto"` health-checks the local backend once, at startup,
-and uses it if it answers. If it does not, and T1 is configured, the turn
-goes to T1 instead and the log says why. The decision is made once per
+and uses it if it answers. If it does not — then, or later when the model
+is really loaded — and T1 is configured, the turn goes to T1 instead and
+the log says why. The decision is made once per
 process rather than per turn: a local model that failed to load will fail
 identically every time, and re-deciding costs a model load each turn.
 """
@@ -128,8 +129,48 @@ class AutoBackend:
         chosen = await self._pick()
         if chosen is None:
             raise RuntimeError("No LLM backend is available")
-        async for chunk in chosen.stream(messages, tools=tools):
+        spoke = False
+        try:
+            async for chunk in chosen.stream(messages, tools=tools):
+                spoke = True
+                yield chunk
+        except Exception as exc:
+            # A health check does not load the model, so this is where a
+            # GGUF the local llama.cpp cannot read actually shows up.
+            if spoke or not await self._switch_to_remote(chosen, exc):
+                raise
+        else:
+            return
+
+        async for chunk in self._remote.stream(messages, tools=tools):
             yield chunk
+
+    async def _switch_to_remote(self, chosen: Any, exc: Exception) -> bool:
+        """Move to T1 for good after the local model failed to answer."""
+        if chosen is not self._local or self._remote is None:
+            return False
+        health = await self._remote.health_check()
+        if not health.get("ok"):
+            log.error("LLM: T1 cannot take over: %s", health.get("error"))
+            return False
+        self._chosen = self._remote
+        self._reason = str(exc)
+        log.warning("LLM: the local model failed (%s) — answering through T1", exc)
+        return True
+
+    async def preload(
+        self, messages: list[dict] | None = None, tools: list[dict] | None = None
+    ) -> None:
+        """Load the local model early, if that is what will answer."""
+        chosen = await self._pick()
+        load = getattr(chosen, "preload", None)
+        if load is None:
+            return
+        try:
+            await load(messages, tools)
+        except Exception as exc:
+            if not await self._switch_to_remote(chosen, exc):
+                raise
 
     async def generate(self, messages: list[dict]) -> str:
         return "".join([chunk async for chunk in self.stream(messages)])

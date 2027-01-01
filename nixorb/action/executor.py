@@ -23,10 +23,12 @@ import contextlib
 import logging
 import os
 import re
+import shlex
 import shutil
 import uuid
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 from nixorb.core.event_bus import Event, EventPayload, bus
 
@@ -79,6 +81,58 @@ def is_high_risk(command: str) -> bool:
     return any(pattern in lowered for pattern in REQUIRE_CONFIRM)
 
 
+#: Openers that hand over to an application and may stay running with it.
+LAUNCHERS = frozenset({"xdg-open", "gtk-launch", "kstart", "kioclient"})
+#: How long to watch a launched application for an immediate failure.
+LAUNCH_GRACE_SECONDS = 1.5
+
+
+def _application_dirs() -> list[Path]:
+    data_home = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local/share")
+    data_dirs = os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share"
+    roots = [data_home, *data_dirs.split(":"), "/var/lib/flatpak/exports/share"]
+    return [Path(root) / "applications" for root in roots if root]
+
+
+def desktop_programs() -> frozenset[str]:
+    """Programs that have a window, according to their .desktop files."""
+    names: set[str] = set()
+    for directory in _application_dirs():
+        for entry in directory.glob("*.desktop"):
+            try:
+                text = entry.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if re.search(r"^Terminal\s*=\s*true", text, re.MULTILINE | re.IGNORECASE):
+                continue
+            match = re.search(r"^Exec\s*=\s*(.+)$", text, re.MULTILINE)
+            if match is None:
+                continue
+            with contextlib.suppress(ValueError, IndexError):
+                names.add(Path(shlex.split(match.group(1))[0]).name)
+    # Wrappers that run something else: matching them would match anything.
+    return frozenset(names - {"env", "sh", "bash", "flatpak", "python", "python3"})
+
+
+def opens_application(command: str) -> bool:
+    """True when this command only starts a desktop application.
+
+    An application runs until it is closed, so waiting for it to finish
+    and killing it at the timeout closed every window NixOrb opened.
+    Anything beyond a plain command line is left to run normally.
+    """
+    if re.search(r"[|;<>`\n]|&&|\$\(", command):
+        return False
+    try:
+        words = shlex.split(command.rstrip("& "))
+    except ValueError:
+        return False
+    if not words:
+        return False
+    program = Path(words[0]).name
+    return program in LAUNCHERS or program in desktop_programs()
+
+
 @dataclass
 class ActionResult:
     """Result of executing an action."""
@@ -120,6 +174,9 @@ class ActionExecutor:
         self._settings = settings
         self._sandbox_available = shutil.which("bwrap") is not None
         self._pending: dict[str, asyncio.Future[bool]] = {}
+        #: Plugins, when there are any. A model given both plugins and
+        #: <ACTION> will sometimes write a plugin's name inside the tag.
+        self.plugins: Any = None
 
         bus.subscribe(Event.ACTION_CONFIRMED, self._on_confirmed)
         bus.subscribe(Event.ACTION_DENIED, self._on_denied)
@@ -177,6 +234,10 @@ class ActionExecutor:
             self._pending.pop(request_id, None)
 
     # ── parsing ──────────────────────────────────────────────────── #
+
+    def commands_in(self, text: str) -> list[str]:
+        """The commands a response asks for, without running them."""
+        return self._extract_actions(text)
 
     def _extract_actions(self, text: str) -> list[str]:
         """Extract <ACTION> commands from the answer — not from the thinking.
@@ -254,8 +315,18 @@ class ActionExecutor:
                     approved=False,
                 )
 
+        plugin = command.strip().removesuffix("()")
+        if self.plugins is not None and self.plugins.get_tool_function(plugin):
+            log.info("Action: '%s' is a plugin — calling it", plugin)
+            return ActionResult(
+                command=command, stdout=await self.plugins.dispatch(plugin, {})
+            )
+
         proc = None
         try:
+            if await asyncio.to_thread(opens_application, command):
+                return await self._launch(command)
+
             log.info("Action: executing '%s'", command)
             proc = await asyncio.create_subprocess_exec(
                 *self._build_command(command),
@@ -302,6 +373,30 @@ class ActionExecutor:
             return ActionResult(
                 command=command, stderr=str(exc), returncode=-1
             )
+
+    async def _launch(self, command: str) -> ActionResult:
+        """Start an application in its own session and leave it running."""
+        log.info("Action: opening '%s'", command)
+        proc = await asyncio.create_subprocess_exec(
+            *self._build_command(command.rstrip("& ")),
+            stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        try:
+            # Shielded: giving up on the wait must not touch the application.
+            code = await asyncio.wait_for(
+                asyncio.shield(proc.wait()), timeout=LAUNCH_GRACE_SECONDS
+            )
+        except TimeoutError:
+            code = 0
+        if code:
+            return ActionResult(
+                command=command, stderr="The application did not start.",
+                returncode=code,
+            )
+        return ActionResult(command=command, stdout="Opened.")
 
     async def handle_llm_output(self, text: str) -> list[ActionResult]:
         """Extract and execute every action in an LLM response."""

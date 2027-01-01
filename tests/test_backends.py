@@ -7,6 +7,7 @@ are exercised where transformers is available.
 """
 from __future__ import annotations
 
+import sys
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -158,8 +159,9 @@ def test_default_tts_is_huggingface_when_available():
         assert isinstance(build_tts(Settings()), HuggingFaceTTS)
 
 
-def test_default_tts_falls_back_to_piper_without_transformers():
+def test_default_tts_falls_back_to_piper_without_transformers(monkeypatch):
     """Selecting an unavailable backend must never leave the orb mute."""
+    monkeypatch.setitem(sys.modules, "kokoro_onnx", None)
     from nixorb.tts.hf_tts import HuggingFaceTTS
     from nixorb.tts.piper_tts import PiperTTS
     from nixorb.tts.tts_factory import build_tts
@@ -180,8 +182,9 @@ def test_huggingface_tts_backend():
     assert engine._model_id == "facebook/mms-tts-eng"
 
 
-def test_huggingface_tts_falls_back_when_transformers_is_missing(caplog):
+def test_huggingface_tts_falls_back_when_transformers_is_missing(caplog, monkeypatch):
     """Selecting an unavailable backend must not leave the orb mute."""
+    monkeypatch.setitem(sys.modules, "kokoro_onnx", None)
     from nixorb.tts.hf_tts import HuggingFaceTTS
     from nixorb.tts.piper_tts import PiperTTS
     from nixorb.tts.tts_factory import build_tts

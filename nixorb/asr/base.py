@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
+from nixorb.asr.vad import BLOCK_SECONDS, SpeechDetector
 from nixorb.core.event_bus import Event, bus
 
 if TYPE_CHECKING:
@@ -27,7 +28,6 @@ log = logging.getLogger(__name__)
 SAMPLE_RATE = 16000
 CHANNELS = 1
 DTYPE = np.float32
-CHUNK_DURATION = 0.5  # seconds per captured block
 # RMS below this counts as silence, at the default mic_sensitivity of 0.5.
 SILENCE_THRESHOLD = 0.015
 # Ends of the sensitivity dial: 1.0 triggers on quiet/distant speech, 0.0
@@ -36,10 +36,6 @@ MIN_SILENCE_THRESHOLD = 0.004
 MAX_SILENCE_THRESHOLD = 0.045
 SILENCE_TIMEOUT = 2.0  # seconds of silence after speech before stopping
 MAX_RECORDING_DURATION = 30.0
-# Spend the first fraction of a second measuring the room rather than
-# listening: a noisy room otherwise trips the VAD on its own hum and records
-# thirty seconds of nothing.
-CALIBRATION_SECONDS = 0.3
 MIN_SPEECH_SECONDS = 0.3  # anything shorter is a click, not a sentence
 
 
@@ -82,18 +78,12 @@ def record_with_vad(
         resolved.index, resolved.name, resolved.reason, threshold,
     )
 
-    block = int(SAMPLE_RATE * CHUNK_DURATION)
-    silence_blocks = int(SAMPLE_RATE * silence_seconds)
+    block = int(SAMPLE_RATE * BLOCK_SECONDS)
     max_samples = int(SAMPLE_RATE * max_seconds)
 
     buffer: list[np.ndarray] = []
-    silence_run = 0
     total = 0
-    heard_speech = False
-
-    calib_needed = int(SAMPLE_RATE * CALIBRATION_SECONDS)
-    calib_seen = 0
-    calib_rms: list[float] = []
+    detector = SpeechDetector(threshold, silence_seconds, MAX_SILENCE_THRESHOLD * 2)
 
     try:
         with sd.InputStream(
@@ -112,44 +102,24 @@ def record_with_vad(
                 buffer.append(chunk)
                 total += len(chunk)
 
-                rms = float(np.sqrt(np.mean(chunk**2)))
-
-                # Calibrate against the room before trusting the threshold.
-                if calib_seen < calib_needed:
-                    calib_rms.append(rms)
-                    calib_seen += len(chunk)
-                    if calib_seen >= calib_needed:
-                        noise_floor = float(np.mean(calib_rms))
-                        adaptive = noise_floor * 2.5
-                        if adaptive > threshold:
-                            threshold = min(adaptive, MAX_SILENCE_THRESHOLD * 2)
-                            log.info(
-                                "ASR: ambient noise floor %.4f raises the VAD "
-                                "threshold to %.4f", noise_floor, threshold,
-                            )
-                    continue
-
-                if rms > threshold:
-                    heard_speech = True
-                    silence_run = 0
-                elif heard_speech:
-                    silence_run += len(chunk)
-
                 bus.emit_sync(
                     Event.MIC_LEVEL,
-                    data={"level": min(1.0, rms / threshold if threshold else 0.0)},
+                    data={"level": detector.feed(chunk)},
                     source="asr",
                 )
 
-                if heard_speech and silence_run >= silence_blocks:
+                if detector.finished:
                     log.info("ASR: silence detected, stopping recording")
                     break
     except Exception as exc:
         log.error("ASR: recording failed: %s", exc)
         return None
 
-    if not heard_speech or not buffer:
-        log.info("ASR: no speech detected")
+    if not detector.heard or not buffer:
+        log.info(
+            "ASR: no speech detected (loudest %.4f, needed %.4f, device '%s')",
+            detector.peak, detector.threshold, resolved.name,
+        )
         return None
 
     audio = np.concatenate(buffer)
@@ -245,6 +215,8 @@ class ASREngine(ABC):
         self._mic_index = getattr(settings, "microphone_index", None)
         self._mic_name = getattr(settings, "microphone_name", "") or ""
         self._recording = False
+        # A trigger can arrive while the startup preload is still running.
+        self._load_lock = asyncio.Lock()
         #: Set when this engine failed to load and another took over.
         self._delegate: ASREngine | None = None
         #: Why the last attempt returned nothing, or "" if it was silence.
@@ -286,6 +258,10 @@ class ASREngine(ABC):
 
     async def preload(self) -> None:
         """Load the model into memory, off the event loop."""
+        async with self._load_lock:
+            await self._preload()
+
+    async def _preload(self) -> None:
         if self._delegate is not None:
             # A stand-in owns loading now. Retrying our own _load would
             # fail exactly as it did the first time.
@@ -339,6 +315,13 @@ class ASREngine(ABC):
             self._delegate.stop_recording()
 
     # ── Pipeline ─────────────────────────────────────────────────── #
+
+    async def transcribe(self, audio: np.ndarray) -> str:
+        """Transcribe 16 kHz mono float32 audio that is already recorded."""
+        await self.preload()
+        if self._delegate is not None:
+            return await self._delegate.transcribe(audio)
+        return (await asyncio.to_thread(self._transcribe, audio)).strip()
 
     async def record_and_transcribe(self) -> str | None:
         """Record until silence, then transcribe. The orb's main entry point."""

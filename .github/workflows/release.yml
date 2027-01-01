@@ -422,6 +422,33 @@ jobs:
         with:
           path: release-assets/
 
+      # The AppImage and Flatpak jobs may fail without stopping a release, so
+      # the notes only offer what was actually built. They used to describe
+      # both regardless, and sent people to files that were not there.
+      - name: Describe the optional downloads
+        id: extras
+        run: |
+          VERSION="${{ needs.meta.outputs.version }}"
+          {
+            echo 'install<<EXTRAS_EOF'
+            if ls release-assets/appimage/*.AppImage >/dev/null 2>&1; then
+              echo '**AppImage (portable)**'
+              echo '```bash'
+              echo "chmod +x NixOrb-${VERSION}-x86_64.AppImage"
+              echo "./NixOrb-${VERSION}-x86_64.AppImage start"
+              echo '```'
+              echo
+            fi
+            if ls release-assets/flatpak/*.flatpak >/dev/null 2>&1; then
+              echo '**Flatpak**'
+              echo '```bash'
+              echo "flatpak install NixOrb-${VERSION}.flatpak"
+              echo 'flatpak run io.nixorb.NixOrb'
+              echo '```'
+            fi
+            echo 'EXTRAS_EOF'
+          } >> "$GITHUB_OUTPUT"
+
       - name: Create or update git tag (manual runs only)
         if: github.event_name == 'workflow_dispatch'
         run: |
@@ -472,17 +499,7 @@ jobs:
             pip install nixorb==${{ needs.meta.outputs.version }}
             ```
 
-            **AppImage (portable)**
-            ```bash
-            chmod +x NixOrb-${{ needs.meta.outputs.version }}-x86_64.AppImage
-            ./NixOrb-${{ needs.meta.outputs.version }}-x86_64.AppImage start
-            ```
-
-            **Flatpak**
-            ```bash
-            flatpak install NixOrb-${{ needs.meta.outputs.version }}.flatpak
-            flatpak run io.nixorb.NixOrb
-            ```
+            ${{ steps.extras.outputs.install }}
 
             ### Changes
             ${{ steps.changelog.outputs.changelog }}

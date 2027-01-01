@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterator
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -121,14 +122,15 @@ def resolve_chain(settings: Settings) -> list[str]:
     return chain
 
 
-def build_tts(settings: Settings) -> Any:
-    """Build the configured TTS engine, falling back only as told to.
+def build_chain(settings: Settings) -> Iterator[Any]:
+    """Every engine that can run here, best first, built as it is asked for.
 
     Every step is logged: silently ending up on a different voice than the
     one configured is the kind of thing that reads as "the setting does
-    nothing".
+    nothing". Always yields at least one engine.
     """
     chain = resolve_chain(settings)
+    built = 0
 
     for position, backend in enumerate(chain):
         try:
@@ -141,15 +143,19 @@ def build_tts(settings: Settings) -> Any:
             log.warning("TTS: %s cannot run here — %s", backend, reason)
             continue
 
-        if position:
+        if position == 0:
+            log.info("TTS: using the %s backend", backend)
+        elif not built:
             log.warning(
                 "TTS: '%s' could not be used — speaking through '%s' instead. "
                 "Set tts_fallbacks to choose a different order.",
                 chain[0], backend,
             )
-        else:
-            log.info("TTS: using the %s backend", backend)
-        return engine
+        built += 1
+        yield engine
+
+    if built:
+        return
 
     log.error(
         "TTS: none of %s could run — the orb will be silent. "
@@ -157,7 +163,12 @@ def build_tts(settings: Settings) -> Any:
     )
     from nixorb.tts.piper_tts import PiperTTS
 
-    return PiperTTS(settings)
+    yield PiperTTS(settings)
+
+
+def build_tts(settings: Settings) -> Any:
+    """The first engine that can run here, falling back only as told to."""
+    return next(build_chain(settings))
 
 
 create_tts = build_tts

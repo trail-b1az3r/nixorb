@@ -128,11 +128,14 @@ def tts(
 
     async def _speak() -> None:
         settings = Settings.load()
-        from nixorb.tts.tts_factory import create_tts
+        from nixorb.tts.failover import FailoverTTS
 
-        tts_engine = create_tts(settings)
+        tts_engine = FailoverTTS(settings)
         typer.echo(f"🔊 Speaking: {text}")
         await tts_engine.speak(text)
+        if tts_engine.last_error:
+            typer.echo(f"❌ {tts_engine.last_error}", err=True)
+            raise typer.Exit(1)
 
     asyncio.run(_speak())
 
@@ -316,6 +319,30 @@ def check() -> None:
 
 
 @app.command()
+def doctor() -> None:
+    """Try every stage for real — speak, hear, think — and say what fails."""
+    settings = Settings.load()
+
+    async def _examine() -> int:
+        from nixorb.doctor import examine
+
+        typer.echo("Trying each stage. A first run may download models.\n")
+        failures = 0
+        async for finding in examine(settings):
+            failures += not finding.ok
+            typer.echo(f"{'✅' if finding.ok else '❌'} {finding.stage}: {finding.detail}")
+            if finding.fix:
+                typer.echo(f"   → {finding.fix}")
+        return failures
+
+    failures = asyncio.run(_examine())
+    if failures:
+        typer.echo(f"\n{failures} stage(s) need attention.")
+        raise typer.Exit(1)
+    typer.echo("\nEverything works. Start it with:  nixorb start")
+
+
+@app.command()
 def setup(
     yes: bool = typer.Option(
         False, "--yes", "-y", help="Write the config without asking."
@@ -386,7 +413,7 @@ def setup(
     apply_plan(plan, settings).save()
     typer.echo(f"\n✅ Written to {config_file()}")
     typer.echo("   Start it with:  nixorb start")
-    typer.echo("   Check it with:  nixorb check")
+    typer.echo("   Test it with:   nixorb doctor")
 
 
 def config_file() -> Any:

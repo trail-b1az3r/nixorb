@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -22,10 +23,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 log = logging.getLogger(__name__)
-
-#: numba trails numpy by a release, and the Nemotron ASR stack pulls numba
-#: in. This is the pairing that broke transcription in the field.
-NUMBA_MAX_NUMPY = (2, 5)
 
 #: Where Nemotron's architecture landed.
 NEMOTRON_MIN_TRANSFORMERS = (5, 13)
@@ -38,6 +35,30 @@ def _version_of(module: str) -> str:
         return version(module)
     except Exception:
         return ""
+
+
+def _numba_conflict() -> str:
+    """Why the installed numba rejects the installed numpy, or "".
+
+    numba trails numpy by a release and refuses to import beside one it does
+    not know, which broke transcription in the field. Its own metadata says
+    where the line is, and with no numba installed there is no conflict.
+    """
+    from importlib.metadata import PackageNotFoundError, requires
+
+    numpy = _version_of("numpy")
+    try:
+        wanted = requires("numba") or []
+    except PackageNotFoundError:
+        return ""
+    for line in wanted:
+        match = re.match(r"numpy\b[^;]*?<\s*([\d.]+)", line)
+        if match and numpy and _tuple(numpy) >= _tuple(match.group(1)):
+            return (
+                f"numpy {numpy} is newer than numba accepts "
+                f"(pip install 'numpy<{match.group(1)}')"
+            )
+    return ""
 
 
 def _tuple(raw: str) -> tuple[int, ...]:
@@ -78,6 +99,7 @@ class Machine:
     torch_cuda: bool = False
     transformers: str = ""
     numpy: str = ""
+    numba_conflict: str = ""
     llama_cpp: str = ""
     faster_whisper: str = ""
     hypernix: str = ""
@@ -105,11 +127,8 @@ class Machine:
             return False, f"transformers {self.transformers} is older than {want}"
         if not self.torch:
             return False, "torch is not installed"
-        if self.numpy and _tuple(self.numpy)[:2] >= NUMBA_MAX_NUMPY:
-            return False, (
-                f"numpy {self.numpy} is newer than numba accepts "
-                f"(pin numpy<{'.'.join(str(n) for n in NUMBA_MAX_NUMPY)})"
-            )
+        if self.numba_conflict:
+            return False, self.numba_conflict
         return True, ""
 
     @property
@@ -226,6 +245,7 @@ def probe(
         torch=_version_of("torch"),
         transformers=_version_of("transformers"),
         numpy=_version_of("numpy"),
+        numba_conflict=_numba_conflict(),
         llama_cpp=_version_of("llama-cpp-python"),
         faster_whisper=_version_of("faster-whisper"),
         hypernix=_version_of("hypernix"),

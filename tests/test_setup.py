@@ -16,6 +16,7 @@ import pytest
 from nixorb.machine import Machine
 from nixorb.settings import Settings
 from nixorb.setup_wizard import (
+    CAPABLE_GGUF_REPO,
     SAFE_GGUF_REPO,
     Plan,
     apply_plan,
@@ -70,6 +71,7 @@ class TestNemotronGating:
         # This is what actually happened: numba trails numpy by a release
         # and the Nemotron stack pulls numba in.
         m = machine(transformers="5.16.1", torch="2.7.1", numpy="2.5.0",
+                    numba_conflict="numpy 2.5.0 is newer than numba accepts",
                     faster_whisper="1.2.1")
         ok, why = m.can_run_nemotron
         assert not ok
@@ -120,6 +122,16 @@ class TestLLMChoice:
         plan = plan_for(choose_llm, m)
         assert value(plan, "llm_backend") == "huggingface"
         assert value(plan, "llm_model") == SAFE_GGUF_REPO
+
+    @pytest.mark.parametrize("ram,version,capable", [
+        (16.0, "0.3.38", True), (16.0, "0.3.9", False), (8.0, "0.3.38", False),
+    ])
+    def test_the_capable_model_needs_memory_and_a_current_llama(
+        self, ram, version, capable
+    ):
+        plan = plan_for(choose_llm, Machine(ram_gb=ram, llama_cpp=version))
+        assert (value(plan, "llm_model") == CAPABLE_GGUF_REPO) is capable
+        assert any("small" in w for w in plan.warnings) is not capable
 
     def test_t1_configured_means_auto(self):
         plan = plan_for(

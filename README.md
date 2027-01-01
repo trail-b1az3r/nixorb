@@ -102,9 +102,10 @@ asr_backend = "vosk"
 asr_model   = "en-us"         # a language, a model name, or a directory
 ```
 
-Kokoro sounds like a person and runs on a CPU. Vosk is less accurate than
-Whisper and does not punctuate, but it is 40 MB and never fails to load —
-the floor NixOrb can always reach.
+Kokoro sounds like a person and runs on a CPU; its model and voices are a
+120 MB download the first time. Vosk is noticeably less accurate than Whisper
+and does not punctuate, but it is 40 MB. Prefer `faster_whisper` unless you
+are short of memory.
 
 ### Any Piper voice
 
@@ -217,7 +218,13 @@ nixorb status         # Check system status
 nixorb quit           # Shut the running orb down
 nixorb ask "What is 2+2?"   # One-shot query
 nixorb check          # Check dependencies
+nixorb doctor         # Try every stage for real and say what fails
 ```
+
+`check` says what is installed; `doctor` says what works. It has your
+configured voice say a sentence, your recogniser transcribe it, and your
+language model answer a question, then listens to the microphone — so a
+problem comes with a name and a fix instead of a silent orb.
 
 `nixorb trigger` talks to the running instance over a Unix socket in
 `$XDG_RUNTIME_DIR`, so it works the same under Wayland, X11, or a bare TTY —
@@ -361,15 +368,18 @@ and whether the configured model is installed.
 | Speech recognition quietly switched to faster-whisper | The configured backend could not load; the log line starting `ASR:` says why. It keeps listening rather than failing every turn, and the decision is made once, not per turn. |
 | `Failed to load model from file: …gguf` | The error now continues with what the file's own header says. "The file itself is fine … architecture 'x'" means the download is good and your llama.cpp is too old: `pip install -U --force-reinstall --no-cache-dir llama-cpp-python`. "Not a usable GGUF" means re-download. |
 | `nemotron failed: expected string or bytes-like object, got 'list'` | Fixed in 2.0.11 — `generate()` returns a batched sequence and the decoder was handed the batch. Upgrade. |
-| `Numba needs NumPy 2.4 or less` | numba (pulled in by the Nemotron stack) trails NumPy by a release. `pip install "numpy<2.5"`. NixOrb falls back to faster-whisper meanwhile. |
+| `Numba needs NumPy … or less` | numba trails NumPy by a release. `nixorb check` names the version your numba accepts. NixOrb does not need numba itself, so this only matters if something else installed it. NixOrb falls back to faster-whisper meanwhile. |
 | Config changes do nothing | Fixed in 2.0.15. Before that, `config/default.toml` was never read at all, a mistyped key was silently ignored, and one badly-typed value reverted the whole file to defaults. `nixorb check` and the log now name the offending key. |
 | It reads its thinking aloud, run together, with no answer | Fixed in 2.0.15. `<think>` blocks are suppressed, streamed tokens keep their spaces, and `llm_max_tokens` defaults to 4096 so a reasoning model can finish thinking *and* answer. |
-| It won't run commands | `nixorb check` now says why: running as root refuses execution outright, and confirmation/sandbox state is listed. Commands the model only weighed up inside `<think>` are never run. |
+| It won't run commands | Before 2.3.0 a custom `llm_system_prompt` — including the one in `config/default.toml` — never told the model how to ask for one; that is now added for you. Small models (under ~3B) still get it wrong sometimes. `nixorb check` says if anything else blocks it: running as root refuses execution outright, and confirmation/sandbox state is listed. Commands the model only weighed up inside `<think>` are never run. |
 | It speaks through Piper although I chose something else | Fixed in 2.1.0. Piper used to be the hardcoded landing place for every failure. The order is `tts_fallbacks` now, the configured backend always leads, and every fall-through is logged with what to install. |
 | Piper only ever uses one voice | Fixed in 2.0.13 — before that it searched disk only, so any voice the installer had not fetched fell back to espeak. Set `tts_voice` to any name from `rhasspy/piper-voices`. |
 | It speaks with espeak although `tts_backend = "piper"` | The log line starting `TTS:` says why: no `piper-tts` binary, or the voice could not be fetched. A `tts_voice` written as prose (the stock default, meant for the HF backend) now falls back to `en_US-lessac-medium` rather than to espeak. |
 | It chose settings on its own the first time I started it | By design, once: with no config at all, NixOrb picks what this machine can run rather than failing on a model it cannot load. Every choice is in the log with its reason. Edit `~/.config/nixorb/config.toml` and it is never touched again. |
-| Kokoro: `could not fetch the Kokoro model` | It needs one ~90 MB ONNX file and a voice pack, fetched once into `~/.local/share/nixorb/kokoro`. Behind a proxy or offline, download them yourself and set `tts_kokoro_model` and `tts_kokoro_voices` to the paths. |
+| Kokoro: `could not fetch …` | In 2.2.0 this happened to everyone: it asked for a file that does not exist. Upgrade. Since 2.3.0 it fetches `kokoro-v1.0.int8.onnx` and `voices-v1.0.bin` from [kokoro-onnx's releases](https://github.com/thewh1teagle/kokoro-onnx/releases/tag/model-files-v1.0), once, into `~/.local/share/nixorb/kokoro`. Offline, put them there yourself, or set `tts_kokoro_model` and `tts_kokoro_voices` to the paths. |
+| `open() got an unexpected keyword argument 'metadata_errors'` | faster-whisper and a newer PyAV disagree. Fixed in 2.3.0, which no longer goes through PyAV. |
+| `No speech detected` although you spoke | Upgrade to 2.3.0, which no longer mistakes a prompt answer for background noise. If it persists, the log line gives the loudest level it heard and the level it needed: raise `mic_sensitivity`, or set `microphone_name` if the device it names is the wrong one. |
+| Something is broken and I don't know what | `nixorb doctor`. |
 | Vosk hears nothing | `asr_model` takes a language tag (`en-us`), a `vosk-model-…` name, or a path to an unpacked model directory. A bare tag downloads the small model on first use; the log line starting `ASR:` says which it resolved to. |
 | Custom wake word ignored | `wake_word_model` must be an openwakeword `.onnx`/`.tflite` path, or one of its bundled names. A Hugging Face repo of a transformers audio classifier is a different kind of model and openwakeword cannot load it — train one with openwakeword's tools instead. |
 | Out of VRAM with an HF LLM | `llm_hf_load_in_4bit = true` (`pip install 'nixorb[quant]'`), or `hf_device = "cpu"`. |

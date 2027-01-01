@@ -8,14 +8,14 @@ language the first time it runs.
 
 That makes it the floor NixOrb can always reach — a Raspberry Pi, a
 low-memory laptop, a machine where nothing ML-shaped is installed. It is
-less accurate than Whisper and it does not punctuate. It also never fails
-to load, which the alternatives cannot say.
+less accurate than Whisper and it does not punctuate.
 """
 from __future__ import annotations
 
 import contextlib
 import json
 import logging
+import re
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
@@ -37,13 +37,16 @@ class VoskASREngine(ASREngine):
 
     name = "vosk"
     supports_streaming = False
-    #: It needs nothing that can break, so there is nothing to fall back to.
-    whisper_fallback = False
+    #: The model still has to be downloaded once, and not every language has
+    #: one. faster-whisper is a base dependency, so it can stand in.
+    whisper_fallback = True
 
     def __init__(self, settings: Settings) -> None:
         super().__init__(settings)
         self._model_name = str(getattr(settings, "asr_model", "") or "")
-        self._language = _language_of(settings)
+        # `asr_model = "fr"` is the documented way to pick a model, so it
+        # wins over asr_language, which every backend shares.
+        self._language = _language_tag(self._model_name) or _language_of(settings)
 
     # ── loading ──────────────────────────────────────────────────── #
 
@@ -74,7 +77,9 @@ class VoskASREngine(ASREngine):
                 return vosk.Model(model_name=self._model_name)
             log.info("ASR: fetching the small Vosk model for %s", self._language)
             return vosk.Model(lang=self._language)
-        except Exception as exc:
+        except (Exception, SystemExit) as exc:
+            # vosk calls sys.exit() for a language or name it does not know.
+            # Left alone that takes the whole assistant down with it.
             raise RuntimeError(
                 f"Vosk could not load a model for '{self._model_name or self._language}': "
                 f"{exc}. Set asr_model to a language like 'en-us', a model "
@@ -105,15 +110,38 @@ class VoskASREngine(ASREngine):
         return _text_of(recogniser.FinalResult())
 
 
+#: Vosk's own names where they differ from the usual language code.
+_VOSK_TAGS = {
+    "en": "en-us", "zh": "cn", "el": "el-gr", "uk": "ua", "kk": "kz",
+    "vi": "vn", "tl": "tl-ph", "fil": "tl-ph",
+}
+#: The regional models there are. Anywhere else the region is dropped.
+_VOSK_REGIONS = frozenset({"en-us", "en-gb", "en-in", "ar-tn", "el-gr", "tl-ph"})
+
+_LANGUAGE_TAG = re.compile(r"[a-z]{2}(-[a-z]{2})?")
+
+
+def _vosk_tag(raw: str) -> str:
+    """Translate a language code into the tag Vosk publishes models under."""
+    tag = raw.strip().lower().replace("_", "-")
+    if tag in _VOSK_REGIONS:
+        return tag
+    base = tag.split("-")[0]
+    return _VOSK_TAGS.get(base, base)
+
+
+def _language_tag(model: str) -> str:
+    """The Vosk tag `asr_model` names, or "" when it is not a language."""
+    text = model.strip().lower().replace("_", "-")
+    return _vosk_tag(text) if _LANGUAGE_TAG.fullmatch(text) else ""
+
+
 def _language_of(settings: Any) -> str:
     """The Vosk language tag to fetch a model for."""
     raw = str(getattr(settings, "asr_language", "") or "").strip().lower()
     if not raw or raw == "auto":
         return DEFAULT_LANGUAGE
-    # "en" -> "en-us"; "en-GB" -> "en-gb"; a full tag passes through.
-    if raw == "en":
-        return DEFAULT_LANGUAGE
-    return raw.replace("_", "-")
+    return _vosk_tag(raw)
 
 
 def _text_of(result: str) -> str:

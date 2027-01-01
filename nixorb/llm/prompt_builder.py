@@ -8,6 +8,30 @@ GLADOS_PREFIX = (
 )
 
 
+ACTION_INSTRUCTIONS = (
+    "To run a shell command on this computer, write it between <ACTION> and "
+    "</ACTION>, like this: Checking the disk. <ACTION>df -h /</ACTION> "
+    "Then stop: the command runs once the user approves it, and you are "
+    "sent its output to answer from. To open an application, use its name: "
+    "<ACTION>firefox</ACTION> A command written any other way does not run, "
+    "so never say you have done something without an ACTION block. Use one "
+    "only when the request needs it. Functions you have been given are not "
+    "shell commands and do not go inside ACTION."
+)
+
+
+def with_action_instructions(system_prompt: str) -> str:
+    """Make sure the model knows how to ask for a command.
+
+    Nothing runs unless the model writes `<ACTION>`, and a custom
+    `llm_system_prompt` that only says "you can run commands" never tells
+    it that. A prompt that already explains the tag is left alone.
+    """
+    if "<action>" in system_prompt.lower():
+        return system_prompt
+    return f"{system_prompt.rstrip()}\n\n{ACTION_INSTRUCTIONS}".lstrip()
+
+
 def build_messages(
     transcript: str,
     system_prompt: str,

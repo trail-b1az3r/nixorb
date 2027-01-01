@@ -94,6 +94,8 @@ class PiperTTS:
         self._espeak_available = shutil.which("espeak-ng") is not None
         self._aplay_available = shutil.which("aplay") is not None
         self._stopped = False
+        #: Why the last speak() produced nothing, or "" if it was fine.
+        self.last_error: str = ""
 
     name = "piper"
 
@@ -209,6 +211,7 @@ class PiperTTS:
 
         text = text.strip()
         self._stopped = False
+        self.last_error = ""
         log.info("TTS: speaking '%s…'", text[:60])
         await bus.emit(Event.TTS_START, data={"text": text[:200]},
                        source="PiperTTS")
@@ -223,6 +226,7 @@ class PiperTTS:
                 "No TTS engine installed — NixOrb will stay silent. "
                 "Install the AUR's piper-tts, or espeak-ng."
             )
+            self.last_error = msg
             log.error("TTS: %s", msg)
             await bus.emit(Event.TTS_ERROR, data={"error": msg},
                            source="PiperTTS")
@@ -272,6 +276,7 @@ class PiperTTS:
         except subprocess.TimeoutExpired:
             log.error("TTS: piper timed out")
             proc.kill()
+            self._speak_espeak_sync(text)
         except Exception as exc:
             log.error("TTS: piper error: %s", exc)
             self._speak_espeak_sync(text)
@@ -283,12 +288,7 @@ class PiperTTS:
             with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as f:
                 wav_path = f.name
 
-            subprocess.run(
-                ["espeak-ng", "-w", wav_path, "-s", "150", text],
-                check=True,
-                capture_output=True,
-                timeout=30,
-            )
+            self._espeak_to_file(text, wav_path)
 
             # Read and play
             import wave
@@ -300,7 +300,17 @@ class PiperTTS:
             Path(wav_path).unlink(missing_ok=True)
 
         except Exception as exc:
+            self.last_error = f"espeak-ng failed: {exc}"
             log.error("TTS: espeak-ng error: %s", exc)
+
+    def _espeak_to_file(self, text: str, wav_path: str) -> None:
+        subprocess.run(
+            # `--` so that text starting with a dash is not read as an option.
+            ["espeak-ng", "-w", wav_path, "-s", str(int(150 * self._speed)), "--", text],
+            check=True,
+            capture_output=True,
+            timeout=30,
+        )
 
     def _play_wav_bytes(self, wav_data: bytes) -> None:
         """Play WAV audio data using sounddevice."""
@@ -324,7 +334,9 @@ class PiperTTS:
             import sounddevice as sd
 
             # Convert bytes to numpy array
-            audio = np.frombuffer(data, dtype=np.int16).astype(np.float32) / 32768.0
+            audio: np.ndarray = (
+                np.frombuffer(data, dtype=np.int16).astype(np.float32) / 32768.0
+            )
 
             if channels > 1:
                 audio = audio.reshape(-1, channels)
@@ -351,12 +363,19 @@ class PiperTTS:
 
     async def synthesize_to_file(self, text: str, output_path: Path) -> bool:
         """Synthesize speech to a WAV file."""
-        if not self._piper_available:
-            return False
-
-        model_path = self._find_voice_model()
+        model_path = (
+            await asyncio.to_thread(self._resolve_voice_model)
+            if self._piper_available else None
+        )
         if model_path is None:
-            return False
+            if not self._espeak_available:
+                return False
+            try:
+                await asyncio.to_thread(self._espeak_to_file, text, str(output_path))
+                return True
+            except Exception as exc:
+                log.error("TTS: espeak-ng error: %s", exc)
+                return False
 
         try:
             proc = await asyncio.create_subprocess_exec(

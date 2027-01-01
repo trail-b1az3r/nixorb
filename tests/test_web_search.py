@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from unittest.mock import patch
 
+from nixorb.settings import Settings
+
 _RESULT_HTML = """
 <div class="result">
   <a class="result__a" href="https://example.com">Example Title</a>
@@ -52,8 +54,11 @@ async def test_search_fails_gracefully():
     async def _fail(_query):
         raise OSError("network down")
 
+    # Pinned: "auto" would go on to hypernix's search where it is installed.
     with patch("nixorb.utils.web_search._fetch", _fail):
-        results = await search("anything")
+        results = await search(
+            "anything", settings=Settings(web_search_provider="duckduckgo")
+        )
 
     assert results == []
 

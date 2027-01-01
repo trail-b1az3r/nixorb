@@ -115,7 +115,12 @@ def test_malformed_toml_falls_back_to_defaults(tmp_path, monkeypatch):
     cfg = tmp_path / "config.toml"
     cfg.write_text("this is not [ valid toml =\n")
     monkeypatch.setenv(_CONFIG_ENV, str(cfg))
-    assert Settings.load().llm_model == "empero-ai/Qwen3.8-2B-Distill-GGUF"
+    broken = Settings.load().llm_model
+
+    # Whatever ships in config/default.toml, not a model named here: that
+    # file is meant to be edited, and editing it should not break this.
+    monkeypatch.setenv(_CONFIG_ENV, str(tmp_path / "absent.toml"))
+    assert broken == Settings.load().llm_model
 
 
 def test_round_trip_preserves_every_field(tmp_path, monkeypatch):

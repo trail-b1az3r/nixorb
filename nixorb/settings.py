@@ -105,6 +105,8 @@ class Settings(BaseModel):
     hotkey: str = "Ctrl+Alt+Space"
 
     # ── ASR ──────────────────────────────────────────────────────── #
+    # "nemotron"       — NVIDIA's streaming ASR, through transformers.
+    # "vosk"           — Kaldi: 40 MB, no torch.
     # "faster_whisper" — CTranslate2 Whisper models (fast, GTX 1080-friendly).
     # "huggingface"    — any transformers ASR model/pipeline (Whisper variants,
     #                     distil-whisper, wav2vec2, Parakeet, Moonshine, ...).
@@ -176,9 +178,13 @@ class Settings(BaseModel):
     # 4-bit quantisation for the non-GGUF (transformers) path, so a larger
     # model fits beside ASR on 8 GB. Needs bitsandbytes: nixorb[quant].
     llm_hf_load_in_4bit: bool = False
-    # NOTE: this is a reasoning model — every response opens with a
-    # <think>...</think> block per its own model card. Nothing currently
-    # strips that before it's spoken/logged.
+    # Let a reasoning model think before it answers. Off by default: the
+    # thinking is never spoken, so out loud it is only a long silence. Models
+    # with no such switch ignore this, and their thinking is still hidden.
+    llm_thinking: bool = False
+    # Context window for GGUF models, in tokens. The oldest turns are dropped
+    # when a conversation outgrows it. Larger costs memory.
+    llm_context: int = 8192
     llm_system_prompt: str = (
         "You are NixOrb, a voice assistant running on Arch Linux with KDE "
         "Plasma 6. You're direct, dryly funny, and don't pad your answers. "
@@ -199,7 +205,7 @@ class Settings(BaseModel):
     action_confirm_timeout: float = 60.0
 
     # ── TTS ──────────────────────────────────────────────────────── #
-    # "piper" | "glados" | "huggingface" | "openai"
+    # "kokoro" | "piper" | "huggingface" | "glados" | "openai" | "espeak"
     tts_backend: str = "huggingface"
     # Tried in order when tts_backend cannot run here. The configured
     # backend is always tried first, whatever this says.

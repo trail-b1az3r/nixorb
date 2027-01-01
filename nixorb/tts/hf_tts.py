@@ -109,6 +109,8 @@ class HuggingFaceTTS:
         self._speed = float(getattr(settings, "tts_speed", 1.0) or 1.0)
         self._engine: Any = None
         self._stopped = False
+        #: Why the last speak() produced nothing, or "" if it was fine.
+        self.last_error: str = ""
 
     def stop(self) -> None:
         """Cut playback off mid-sentence (barge-in)."""
@@ -130,6 +132,13 @@ class HuggingFaceTTS:
             return False
 
     # ── Loading ──────────────────────────────────────────────────── #
+
+    async def preload(self) -> None:
+        """Fetch and load the model now, rather than mid-answer."""
+        import asyncio
+
+        if self._engine is None:
+            self._engine = await asyncio.to_thread(self._load)
 
     def _load(self) -> dict[str, Any]:
         transformers = hf.require("transformers")
@@ -236,6 +245,7 @@ class HuggingFaceTTS:
 
         text = text.strip()[:MAX_CHARS]
         self._stopped = False
+        self.last_error = ""
         log.info("TTS: speaking '%s…' via %s", text[:60], self._model_id)
         await bus.emit(Event.TTS_START, data={"text": text[:200]}, source=self.name)
 
@@ -243,6 +253,7 @@ class HuggingFaceTTS:
             audio, rate = await asyncio.to_thread(self._synthesize, text)
         except Exception as exc:
             msg = f"Hugging Face TTS failed ({self._model_id}): {exc}"
+            self.last_error = msg
             log.error("TTS: %s", msg)
             await bus.emit(Event.TTS_ERROR, data={"error": msg}, source=self.name)
             await bus.emit(

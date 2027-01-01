@@ -17,7 +17,7 @@ import logging
 from dataclasses import dataclass, field
 from typing import Any
 
-from nixorb.machine import Machine, probe
+from nixorb.machine import Machine, _tuple, probe
 
 log = logging.getLogger(__name__)
 
@@ -43,6 +43,14 @@ WHISPER_BY_RAM = (
 #: Not the sharpest model available — one that works without a rebuild.
 SAFE_GGUF_REPO = "Qwen/Qwen2.5-1.5B-Instruct-GGUF"
 SAFE_GGUF_FILE = "qwen2.5-1.5b-instruct-q4_k_m.gguf"
+
+#: Big enough to run commands reliably, which the one above is not: asked to
+#: open Firefox, it says Firefox is already open.
+CAPABLE_GGUF_REPO = "XHToken/Spark-X2.5-4B-GGUF"
+CAPABLE_GGUF_FILE = "Spark-X2.5-4B-Q4_K_M.gguf"
+CAPABLE_MIN_RAM_GB = 12
+#: The oldest llama-cpp-python this was actually loaded with.
+CAPABLE_MIN_LLAMA_CPP = (0, 3, 38)
 
 #: Ships with piper-voices and downloads in seconds.
 SAFE_PIPER_VOICE = "en_US-lessac-medium"
@@ -144,8 +152,20 @@ def choose_llm(machine: Machine, plan: Plan, settings: Any = None) -> None:
     ok, reason = machine.can_run_gguf
     if ok:
         plan.add("llm_backend", "huggingface", "llama-cpp-python is installed")
+        if (
+            machine.ram_gb >= CAPABLE_MIN_RAM_GB
+            and _tuple(machine.llama_cpp) >= CAPABLE_MIN_LLAMA_CPP
+        ):
+            plan.add("llm_model", CAPABLE_GGUF_REPO, "good at running commands")
+            plan.add("llm_gguf_file", CAPABLE_GGUF_FILE, "the Q4_K_M quant, 2.6 GB")
+            return
         plan.add("llm_model", SAFE_GGUF_REPO, "small, and loadable by current llama.cpp")
         plan.add("llm_gguf_file", SAFE_GGUF_FILE, "the Q4_K_M quant, about 1 GB")
+        plan.warnings.append(
+            "This model is small: it answers questions, but often gets it wrong "
+            f"when asked to run something. {CAPABLE_GGUF_REPO} does better, given "
+            f"{CAPABLE_MIN_RAM_GB} GB of RAM and a current llama-cpp-python."
+        )
         if machine.ram_gb and machine.ram_gb < 8:
             plan.warnings.append(
                 f"{machine.ram_gb} GB of RAM is tight for any local model — "

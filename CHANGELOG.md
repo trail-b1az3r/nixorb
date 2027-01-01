@@ -1,3 +1,99 @@
+## [2.3.0] — 2027-01-01
+
+2.2.0 was tested against stand-ins for Kokoro, Vosk and Whisper. This
+release was tested by running the real ones, and most of what follows is
+what that turned up.
+
+### Fixed
+
+- **Kokoro never worked in 2.2.0.** It asked the Hub for a `voices.bin`
+  that does not exist, so every sentence ended in a 404 and silence. The
+  model and voices now come from kokoro-onnx's own release, are checked
+  against a checksum, and are only kept once complete. A voice it does
+  not have falls back to `af_heart`, a voice's own language is used
+  unless you set `tts_language`, and `tts_speed` is held to the range it
+  accepts.
+
+- **Every Whisper transcription failed with a current PyAV**
+  (`unexpected keyword argument 'metadata_errors'`). faster-whisper is
+  the default recogniser and the fallback for the others, so nothing was
+  heard at all. Audio now goes to it directly, without PyAV.
+
+- **"No speech detected" when you answered straight away.** The first half
+  second was taken as background noise. If you were already talking, your
+  own voice set the level to beat and the rest went unheard. Each moment
+  is now compared with the quietest so far, so it does not matter when
+  you start. Applies to every recogniser.
+
+- **The model was never told how to run a command.** Only text inside
+  `<ACTION>` runs, and a custom `llm_system_prompt`, the one in
+  `config/default.toml` included, did not mention it. The instructions
+  are now added when they are missing.
+
+- **Applications it opened were killed after 30 seconds.** Anything with
+  a desktop entry is now started on its own and left running.
+
+- **Some reasoning models read their thinking aloud** because they close a
+  `<think>` block they never opened. NixOrb now turns thinking off through
+  the model's chat template; `llm_thinking = true` turns it back on.
+
+- **`asr_model = "fr"` did nothing with Vosk**, which used `asr_language`
+  and so loaded English. Codes such as `uk` and `zh` are translated to
+  Vosk's own, and a language it lacks no longer exits the whole program.
+
+- **Plugins were unreachable from GGUF and Hugging Face models.** Tools are
+  now offered through the model's own chat template, calls are understood
+  in the formats Qwen, GLM and Spark write, and results go back in a form
+  those templates accept. A call that arrived in pieces was read aloud.
+
+- **Turns that ended in silence.** If the model finishes on a command or on
+  nothing at all, NixOrb says how it went.
+
+- **Streaming Nemotron ignored `microphone_name`** and could record the
+  speakers instead of the microphone.
+
+- **Long conversations stopped working** once they passed a fixed 4096
+  tokens. The oldest turns are now dropped, and the window is
+  `llm_context` (8192).
+
+- **Saving the settings window changed your backends.** Its lists lacked
+  Kokoro, Vosk, Nemotron, `auto` and T1, and saving replaced a missing
+  one with the first on the list. `llm_max_tokens` above 4096 was cut too.
+
+- **Nemotron was refused** on any numpy from 2.5, whether or not numba was
+  installed. The limit now comes from the numba you have, if any.
+
+### Added
+
+- **`nixorb doctor`** runs each stage for real: your voice says a
+  sentence, your recogniser transcribes it, your model answers a
+  question, and the microphone is listened to. Each failure comes with
+  the reason and a fix.
+
+- **A voice that fails is replaced while speaking.** The fallback chain
+  used to be consulted only at startup, where a model that cannot be
+  downloaded or loaded still looks fine. The next voice now says the same
+  sentence. `auto` likewise moves to T1, if configured, when the local
+  model fails to load.
+
+- **Up to three rounds of commands per request**, so it can look,
+  then act on what it saw. Each one still asks first. Turning one down
+  ends the chain.
+
+### Changed
+
+- `nixorb setup` picks Spark-X2.5-4B (2.6 GB) when there are 12 GB of RAM
+  and a llama-cpp-python that loads it. The 1.5B model it always used
+  before answers questions but rarely gets a command right.
+
+- The voice and language model load in the background at startup rather
+  than in the middle of the first question.
+- The orb shows that it is loading instead of listening before it can
+  hear, and keeps the recogniser loaded when there is no GPU to free.
+- When recognition or the language model fails, it says so.
+- Release notes only offer the AppImage and Flatpak when they were built.
+  Neither has been building.
+
 ## [2.2.0] — 2026-09-27
 
 NixOrb configures itself for the machine it is on, and can speak and

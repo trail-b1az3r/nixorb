@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
@@ -32,10 +33,18 @@ class GladosTTS:
     neutral voice and slightly robotic pitch.
     """
 
+    name = "glados"
+
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
         self._pipeline: tuple[str, Any] | None = None
         self._loaded   = False
+        #: Why the last speak() produced nothing, or "" if it was fine.
+        self.last_error: str = ""
+
+    def stop(self) -> None:
+        """Cut playback off mid-sentence (barge-in)."""
+        sd.stop()
 
     def _load(self) -> tuple[str, Any]:
         try:
@@ -55,6 +64,7 @@ class GladosTTS:
             return _load_speecht5(self._settings.hf_token)
 
     async def speak(self, text: str) -> None:
+        self.last_error = ""
         await bus.emit(Event.TTS_START, source="GladosTTS")
         loop = asyncio.get_running_loop()
         try:
@@ -69,6 +79,7 @@ class GladosTTS:
                 )
                 await loop.run_in_executor(None, _play, pcm)
         except Exception as exc:
+            self.last_error = str(exc)
             log.exception("GladosTTS synthesis failed")
             await bus.emit(
                 Event.LOG,
@@ -77,6 +88,22 @@ class GladosTTS:
             )
         finally:
             await bus.emit(Event.TTS_DONE, source="GladosTTS")
+
+    async def synthesize_to_file(self, text: str, output_path: Path) -> bool:
+        """Write speech to a WAV file instead of playing it."""
+        import soundfile as sf
+
+        try:
+            if not self._loaded:
+                self._pipeline = await asyncio.to_thread(self._load)
+                self._loaded   = True
+            pcm = await asyncio.to_thread(self._synthesise, text)
+            samples = np.frombuffer(pcm or b"", dtype=np.int16)
+            await asyncio.to_thread(sf.write, str(output_path), samples, 16000)
+            return bool(samples.size)
+        except Exception as exc:
+            log.error("TTS: GLaDOS could not synthesise: %s", exc)
+            return False
 
     def _synthesise(self, text: str) -> bytes | None:
         if self._pipeline is None:

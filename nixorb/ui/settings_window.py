@@ -28,6 +28,15 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+# The lists come from the factories: a backend missing here was not merely
+# hidden — saving the dialog replaced it with the first one on the list.
+from nixorb.asr.factory import BACKENDS as ASR_BACKENDS
+from nixorb.asr.factory import normalise_backend as normalise_asr
+from nixorb.llm.factory import BACKENDS as LLM_BACKENDS
+from nixorb.llm.factory import normalise_backend as normalise_llm
+from nixorb.tts.tts_factory import BACKENDS as TTS_BACKENDS
+from nixorb.tts.tts_factory import normalise_backend as normalise_tts
+
 log = logging.getLogger(__name__)
 
 # Singleton instance
@@ -112,7 +121,7 @@ class SettingsWindow(QDialog):
 
         # Backend
         self._asr_backend_combo = QComboBox()
-        self._asr_backend_combo.addItems(["faster_whisper", "huggingface"])
+        self._asr_backend_combo.addItems(ASR_BACKENDS)
         layout.addRow("ASR Backend:", self._asr_backend_combo)
 
         # Model
@@ -167,7 +176,7 @@ class SettingsWindow(QDialog):
 
         # Backend
         self._llm_backend_combo = QComboBox()
-        self._llm_backend_combo.addItems(["ollama", "huggingface", "openai"])
+        self._llm_backend_combo.addItems(LLM_BACKENDS)
         layout.addRow("LLM Backend:", self._llm_backend_combo)
 
         # Ollama host
@@ -198,7 +207,7 @@ class SettingsWindow(QDialog):
 
         # Max tokens
         self._max_tokens_spin = QSpinBox()
-        self._max_tokens_spin.setRange(64, 4096)
+        self._max_tokens_spin.setRange(64, 32768)
         layout.addRow("Max Tokens:", self._max_tokens_spin)
 
         # Temperature
@@ -222,7 +231,7 @@ class SettingsWindow(QDialog):
 
         # Backend
         self._tts_backend_combo = QComboBox()
-        self._tts_backend_combo.addItems(["piper", "glados", "huggingface", "openai"])
+        self._tts_backend_combo.addItems(TTS_BACKENDS)
         layout.addRow("TTS Backend:", self._tts_backend_combo)
 
         # HuggingFace repo (huggingface backend only)
@@ -302,7 +311,7 @@ class SettingsWindow(QDialog):
         self._opacity_slider.setValue(int(s.orb_opacity * 100))
 
         # ASR
-        idx = self._asr_backend_combo.findText(getattr(s, "asr_backend", "faster_whisper"))
+        idx = self._asr_backend_combo.findText(normalise_asr(s.asr_backend))
         if idx >= 0:
             self._asr_backend_combo.setCurrentIndex(idx)
         self._asr_model_edit.setText(s.asr_model)
@@ -313,7 +322,7 @@ class SettingsWindow(QDialog):
         self._mic_sens_slider.setValue(int(s.mic_sensitivity * 100))
 
         # LLM
-        idx = self._llm_backend_combo.findText(s.llm_backend)
+        idx = self._llm_backend_combo.findText(normalise_llm(s.llm_backend))
         if idx >= 0:
             self._llm_backend_combo.setCurrentIndex(idx)
         self._ollama_host_edit.setText(s.ollama_host)
@@ -326,7 +335,7 @@ class SettingsWindow(QDialog):
         self._system_prompt_edit.setPlainText(s.llm_system_prompt)
 
         # TTS
-        idx = self._tts_backend_combo.findText(s.tts_backend)
+        idx = self._tts_backend_combo.findText(normalise_tts(s.tts_backend))
         if idx >= 0:
             self._tts_backend_combo.setCurrentIndex(idx)
         self._tts_hf_repo_edit.setText(getattr(s, "tts_hf_repo", ""))

@@ -6,7 +6,6 @@ transformers stack, INT8 on the GPU. Recording and VAD live in
 """
 from __future__ import annotations
 
-import io
 import logging
 from typing import TYPE_CHECKING, Any
 
@@ -14,7 +13,6 @@ import numpy as np
 
 from nixorb.asr.base import (  # noqa: F401  (re-exported for callers/tests)
     CHANNELS,
-    CHUNK_DURATION,
     DTYPE,
     MAX_RECORDING_DURATION,
     MAX_SILENCE_THRESHOLD,
@@ -97,14 +95,12 @@ class WhisperEngine(ASREngine):
         if self._model is None:
             raise RuntimeError("Whisper model not loaded")
 
-        import soundfile as sf
-
-        wav = io.BytesIO()
-        sf.write(wav, audio, SAMPLE_RATE, format="WAV", subtype="PCM_16")
-        wav.seek(0)
-
+        # The samples go in directly: they are already 16 kHz mono, which is
+        # all faster-whisper needs. Wrapping them in a WAV made it decode the
+        # file again through PyAV, and a PyAV release that dropped an argument
+        # faster-whisper still passes broke every transcription.
         segments, info = self._model.transcribe(
-            wav,
+            np.asarray(audio, dtype=np.float32),
             language=self._language or None,
             beam_size=5,
             best_of=5,

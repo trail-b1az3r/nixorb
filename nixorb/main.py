@@ -36,6 +36,9 @@ _SCREEN_KW = frozenset({
 # How many times the model may call tools before we insist on an answer.
 MAX_TOOL_ROUNDS = 4
 
+# How many times one request may run commands, see the output and run more.
+MAX_ACTION_ROUNDS = 3
+
 # Upper bound on one capture, used to size the follow-up wait.
 MAX_RECORDING_SECONDS = 30.0
 
@@ -62,6 +65,20 @@ def _strip_actions(text: str) -> str:
     from nixorb.llm.reasoning import ACTION_TAGS, REASONING_TAGS, strip_tags
 
     return strip_tags(text, ACTION_TAGS + REASONING_TAGS)
+
+
+def _outcome(results: list[Any], unfinished: bool = False) -> str:
+    """What to say when the model finished without saying anything.
+
+    `unfinished`: its last words were a command that was not run.
+    """
+    if not results:
+        return "Sorry, I have no answer to that."
+    if not all(r.approved for r in results):
+        return "Okay, I didn't run it."
+    if all(r.success for r in results):
+        return "Sorry, I couldn't finish that." if unfinished else "Done."
+    return "Sorry, that command didn't work."
 
 
 def _wants_screen(text: str) -> bool:
@@ -196,9 +213,9 @@ async def _async_main(settings, app) -> None:
         # TTS — Piper, GLaDOS, any HuggingFace TTS model, or OpenAI TTS, per
         # settings.tts_backend. Previously always PiperTTS regardless of
         # what was configured.
-        from nixorb.tts.tts_factory import build_tts
-        tts = build_tts(settings)
-        log.info("TTS: backend '%s'", getattr(tts, "name", settings.tts_backend))
+        from nixorb.tts.failover import FailoverTTS
+        tts = FailoverTTS(settings)
+        log.info("TTS: backend '%s'", tts.name)
 
         # Wraps whichever engine we got, so each sentence is spoken as the
         # model produces it instead of after the whole answer lands.
@@ -229,6 +246,8 @@ async def _async_main(settings, app) -> None:
         plugin_loader = PluginLoader(settings.plugin_dir)
         if settings.plugins_enabled:
             plugin_loader.load_all()
+        if executor is not None:
+            executor.plugins = plugin_loader
 
         # Let timer_plugin speak its reminders through the active TTS
         # backend, not just a desktop notification. set_timer() fires from
@@ -303,7 +322,25 @@ async def _async_main(settings, app) -> None:
             task.add_done_callback(background.discard)
             return task
 
-        _spawn(_preload_asr(), "asr-preload")
+        async def _preload_rest() -> None:
+            """Load the voice and the language model before they are needed.
+
+            Both used to load on the first question, so a first run sat in
+            silence through a download with nothing to say why.
+            """
+            await _preload_asr()
+            await tts.preload()
+            load = getattr(llm, "preload", None)
+            if load is None:
+                return
+            try:
+                await load(conversation[:1], _tool_definitions())
+                log.info("LLM: model loaded")
+            except Exception as exc:
+                log.warning("LLM preload failed: %s", exc)
+
+        def _tool_definitions() -> list[dict] | None:
+            return plugin_loader.get_tool_definitions() or None
 
         # ── Hotkey manager ───────────────────────────────────────────── #
         from nixorb.ui.hotkey import HotkeyManager
@@ -327,9 +364,32 @@ async def _async_main(settings, app) -> None:
         bus.subscribe(Event.MIC_MUTED, _on_mic_muted)
 
         # ── Main conversation handler ────────────────────────────────── #
+        from nixorb.llm.prompt_builder import with_action_instructions
+        system_prompt = settings.llm_system_prompt
+        if executor is not None:
+            system_prompt = with_action_instructions(system_prompt)
         conversation: list[dict[str, str]] = [
-            {"role": "system", "content": settings.llm_system_prompt}
+            {"role": "system", "content": system_prompt}
         ]
+        _spawn(_preload_rest(), "preload")
+
+        # Dropping the speech model after every turn frees VRAM for the LLM.
+        # Without a GPU there is none to free, and the reload landed while
+        # the orb already said it was listening.
+        from nixorb.hf import resolve_device
+        shares_gpu = (
+            await asyncio.to_thread(resolve_device, settings.hf_device) == "cuda"
+        )
+
+        async def _say_problem(text: str) -> None:
+            """Say that something broke, instead of just going quiet."""
+            await bus.emit(Event.ORB_ERROR, source="main")
+            await speaker.start()
+            if settings.tts_streaming:
+                await speaker.feed(text)
+                await speaker.finish()
+            else:
+                await speaker.say(text)
 
         async def _stream_with_tools(messages, tools, depth: int = 0,
                                      on_text=None) -> str:
@@ -354,17 +414,28 @@ async def _async_main(settings, app) -> None:
                     )
                 return text
 
-            messages.append(
-                {"role": "assistant", "content": text, "tool_calls": calls}
-            )
+            # The nested shape is the one chat templates and servers read
+            # back; a flat {"name": …} made the next round fail.
             for call in calls:
-                name = call.get("name", "")
                 args = call.get("arguments") or {}
                 if isinstance(args, str):
                     try:
                         args = json.loads(args)
                     except json.JSONDecodeError:
                         args = {}
+                call["arguments"] = args
+            messages.append({
+                "role": "assistant", "content": text,
+                "tool_calls": [
+                    {"type": "function", "function": {
+                        "name": call.get("name", ""), "arguments": call["arguments"],
+                    }}
+                    for call in calls
+                ],
+            })
+            for call in calls:
+                name = call.get("name", "")
+                args = call["arguments"]
                 log.info("🔧 Tool call: %s(%s)", name, args)
                 result = await plugin_loader.dispatch(name, args)
                 log.info("🔧 Tool result: %s → %s", name, result[:120])
@@ -387,6 +458,12 @@ async def _async_main(settings, app) -> None:
                 log.debug("Mic muted — ignoring trigger")
                 return
 
+            if not asr.is_loaded and not (getattr(payload, "data", None) or {}).get(
+                "transcript"
+            ):
+                # Not listening yet, so do not look like it.
+                await bus.emit(Event.ORB_THINKING, source="main")
+                await asr.preload()
             await bus.emit(Event.ORB_LISTENING, source="main")
             log.info("🎙 Listening…")
 
@@ -419,6 +496,10 @@ async def _async_main(settings, app) -> None:
                         data={"level": "error",
                               "msg": f"❌ Could not transcribe: {failure}"},
                         source="main",
+                    )
+                    await _say_problem(
+                        "Sorry, speech recognition failed. "
+                        "Run nixorb doctor to see why."
                     )
                 else:
                     log.info("No speech detected")
@@ -480,10 +561,11 @@ async def _async_main(settings, app) -> None:
                     await bus.emit(Event.SCREEN_CAPTURE_DONE, source="main")
 
             # Add to conversation
+            asked = len(conversation)
             conversation.append({"role": "user", "content": user_msg})
 
-            # Unload Whisper to free VRAM for LLM
-            await asr.unload()
+            if shares_gpu:
+                await asr.unload()
             await bus.emit(Event.ORB_THINKING, source="main")
             log.info("🤔 Querying LLM: %s/%s", settings.llm_backend, llm_model)
 
@@ -491,7 +573,7 @@ async def _async_main(settings, app) -> None:
             await bus.emit(Event.ORB_SPEAKING, source="main")
             await speaker.start()
             try:
-                tools = plugin_loader.get_tool_definitions() or None
+                tools = _tool_definitions()
                 response = await _stream_with_tools(
                     conversation, tools, on_text=speaker.feed
                 )
@@ -499,8 +581,12 @@ async def _async_main(settings, app) -> None:
             except Exception as exc:
                 log.error("LLM error: %s", exc)
                 await bus.emit(Event.LLM_ERROR, data={"error": str(exc)}, source="main")
-                await bus.emit(Event.ORB_ERROR, source="main")
-                await asyncio.sleep(2)
+                # Unanswered, so it would only confuse the next question.
+                del conversation[asked:]
+                await _say_problem(
+                    "Sorry, the language model is not working. "
+                    "Run nixorb doctor to see why."
+                )
                 await bus.emit(Event.ORB_IDLE, source="main")
                 return
 
@@ -521,32 +607,64 @@ async def _async_main(settings, app) -> None:
                     {"type": "conversation"},
                 )
 
-            # Execute any actions
-            action_results = (
-                await executor.handle_llm_output(response) if executor else []
-            )
-            if action_results:
-                # Report stderr too — the model needs to see failures, not
-                # just silence, or it will happily claim the command worked.
+            # Execute any actions, and let the model act on what they say:
+            # "why is my wifi down" takes more than one command.
+            ran: list[str] = []
+            asked_for = response
+            action_results: list[Any] = []
+            for remaining in range(MAX_ACTION_ROUNDS - 1, -1, -1):
+                if executor is None:
+                    break
+                commands = executor.commands_in(response)
+                if not commands or commands == ran:
+                    # The same again would only fail the same way.
+                    break
+                ran, asked_for = commands, response
+                action_results = await executor.handle_llm_output(response)
+                # Report failures too — the model needs to see them, or it
+                # will happily claim the command worked.
                 result_texts = [
-                    str(r) for r in action_results if r.stdout or r.stderr
+                    str(r) for r in action_results
+                    if r.stdout or r.stderr or r.returncode
                 ]
-                if result_texts:
-                    result_msg = "\n\n".join(result_texts)
-                    conversation.append(
-                        {"role": "user", "content": f"<RESULT>\n{result_msg}\n</RESULT>"}
+                if not result_texts:
+                    break
+                # Turned down: do not keep asking.
+                last = not remaining or not all(r.approved for r in action_results)
+                conversation.append({
+                    "role": "user",
+                    "content": "Command output:\n\n" + "\n\n".join(result_texts) + (
+                        "\n\nAnswer me in words now, without running anything else."
+                        if last else ""
+                    ),
+                })
+                try:
+                    # Ends whatever was said before the command ran.
+                    await speaker.feed("\n\n")
+                    followup = await _stream_with_tools(
+                        conversation, tools, on_text=speaker.feed
                     )
-                    try:
-                        followup = await _stream_with_tools(
-                            conversation, tools, on_text=speaker.feed
-                        )
-                        if followup:
-                            conversation.append(
-                                {"role": "assistant", "content": followup}
-                            )
-                            response = followup
-                    except Exception as exc:
-                        log.warning("Follow-up LLM call failed: %s", exc)
+                except Exception as exc:
+                    log.warning("Follow-up LLM call failed: %s", exc)
+                    break
+                if not followup:
+                    break
+                log.info("🤖 Response (%d chars): %s", len(followup), followup[:200])
+                conversation.append({"role": "assistant", "content": followup})
+                response = followup
+                if last:
+                    break
+
+            # A turn that ends on a command, or on nothing, still has to end
+            # in words. Silence is indistinguishable from being broken.
+            if not _strip_actions(response):
+                closing = _outcome(
+                    action_results, unfinished=response != asked_for and bool(ran)
+                )
+                log.info("🔊 Nothing to say — closing with %r", closing)
+                response = closing
+                if settings.tts_streaming:
+                    await speaker.feed(f"\n\n{closing}")
 
             # Copy code blocks to clipboard
             if settings.clipboard_enabled:
@@ -577,7 +695,11 @@ async def _async_main(settings, app) -> None:
 
             # Trim conversation history
             if len(conversation) > 22:
-                conversation[1:] = conversation[-20:]
+                recent = conversation[-20:]
+                # Chat templates expect the history to open with the user.
+                while recent and recent[0].get("role") != "user":
+                    del recent[0]
+                conversation[1:] = recent
 
         async def _listen_for_follow_up() -> str | None:
             """Briefly listen again so you can just keep talking."""

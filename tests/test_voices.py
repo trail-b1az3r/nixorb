@@ -129,7 +129,8 @@ class TestVoskHelpers:
     @pytest.mark.parametrize(
         "configured,expected",
         [("", "en-us"), ("auto", "en-us"), ("en", "en-us"),
-         ("de", "de"), ("en_GB", "en-gb"), ("fr-FR", "fr-fr")],
+         ("de", "de"), ("en_GB", "en-gb"), ("fr-FR", "fr"),
+         ("zh", "cn"), ("uk", "ua"), ("el", "el-gr")],
     )
     def test_language_tags(self, configured, expected):
         from nixorb.asr.vosk_asr import _language_of

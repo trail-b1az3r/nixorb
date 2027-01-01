@@ -31,13 +31,16 @@ import numpy as np
 from nixorb import hf
 from nixorb.asr.base import (
     MAX_RECORDING_DURATION,
+    MAX_SILENCE_THRESHOLD,
     MIN_SPEECH_SECONDS,
     SAMPLE_RATE,
     SILENCE_TIMEOUT,
     ASREngine,
     record_with_vad,
 )
+from nixorb.asr.vad import SpeechDetector
 from nixorb.core.event_bus import Event, bus
+from nixorb.utils.audio import resolve_input_device
 
 if TYPE_CHECKING:
     from nixorb.settings import Settings
@@ -422,17 +425,19 @@ class NemotronASREngine(ASREngine):
             return
 
         block = max(256, int(SAMPLE_RATE * 0.08))  # one 80ms model frame
-        threshold = self._vad_threshold
-        silence_needed = int(SAMPLE_RATE * SILENCE_TIMEOUT)
+        detector = SpeechDetector(
+            self._vad_threshold, SILENCE_TIMEOUT, MAX_SILENCE_THRESHOLD * 2,
+            block_seconds=block / SAMPLE_RATE,
+        )
         max_samples = int(SAMPLE_RATE * MAX_RECORDING_DURATION)
-        silence_run = 0
-        heard = False
         total = 0
 
         try:
+            resolved = resolve_input_device(self._mic_index, self._mic_name)
+            log.info("ASR: recording from '%s' (%s)", resolved.name, resolved.reason)
             with sd.InputStream(
                 samplerate=SAMPLE_RATE, channels=1, dtype=np.float32,
-                device=self._mic_index, blocksize=block,
+                device=resolved.index, blocksize=block,
             ) as stream:
                 while self._recording and total < max_samples:
                     chunk, _ = stream.read(block)
@@ -440,20 +445,13 @@ class NemotronASREngine(ASREngine):
                     live.append(chunk)
                     total += len(chunk)
 
-                    rms = float(np.sqrt(np.mean(chunk**2)))
-                    if rms > threshold:
-                        heard = True
-                        silence_run = 0
-                    elif heard:
-                        silence_run += len(chunk)
-
                     bus.emit_sync(
                         Event.MIC_LEVEL,
-                        data={"level": min(1.0, rms / threshold if threshold else 0.0)},
+                        data={"level": detector.feed(chunk)},
                         source=self.name,
                     )
 
-                    if heard and silence_run >= silence_needed:
+                    if detector.finished:
                         break
         except Exception as exc:
             log.error("ASR: streaming capture failed: %s", exc)

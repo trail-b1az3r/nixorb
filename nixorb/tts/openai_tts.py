@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -17,23 +18,27 @@ log = logging.getLogger(__name__)
 
 
 class OpenAITTS:
+    name = "openai"
     SAMPLE_RATE = 24_000
 
     def __init__(self, settings: Settings) -> None:
         import openai
         self._client = openai.AsyncOpenAI(api_key=settings.openai_api_key)
-        self._voice  = settings.tts_voice or "alloy"
+        # tts_voice is shared, and may describe a voice or name a Piper one.
+        voice = settings.tts_voice.strip()
+        self._voice  = voice if voice.isalpha() else "alloy"
+        #: Why the last speak() produced nothing, or "" if it was fine.
+        self.last_error: str = ""
+
+    def stop(self) -> None:
+        """Cut playback off mid-sentence (barge-in)."""
+        sd.stop()
 
     async def speak(self, text: str) -> None:
+        self.last_error = ""
         await bus.emit(Event.TTS_START, source="OpenAITTS")
         try:
-            response = await self._client.audio.speech.create(
-                model="tts-1",
-                voice=self._voice,
-                input=text[:4_096],   # API limit
-                response_format="pcm",
-            )
-            pcm_bytes: bytes = response.content
+            pcm_bytes = await self._synthesise(text)
 
             # Emit PCM so orb can animate to the audio
             await bus.emit(
@@ -45,10 +50,32 @@ class OpenAITTS:
 
             loop = asyncio.get_running_loop()
             await loop.run_in_executor(None, self._play_pcm, pcm_bytes)
-        except Exception:
+        except Exception as exc:
+            self.last_error = str(exc)
             log.exception("OpenAI TTS failed")
         finally:
             await bus.emit(Event.TTS_DONE, source="OpenAITTS")
+
+    async def _synthesise(self, text: str) -> bytes:
+        response = await self._client.audio.speech.create(
+            model="tts-1",
+            voice=self._voice,
+            input=text[:4_096],   # API limit
+            response_format="pcm",
+        )
+        return response.content
+
+    async def synthesize_to_file(self, text: str, output_path: Path) -> bool:
+        """Write speech to a WAV file instead of playing it."""
+        import soundfile as sf
+
+        try:
+            pcm = np.frombuffer(await self._synthesise(text), dtype=np.int16)
+            await asyncio.to_thread(sf.write, str(output_path), pcm, self.SAMPLE_RATE)
+            return True
+        except Exception as exc:
+            log.error("TTS: OpenAI could not synthesise: %s", exc)
+            return False
 
     def _play_pcm(self, pcm: bytes) -> None:
         arr = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32_768.0

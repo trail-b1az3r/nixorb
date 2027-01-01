@@ -33,14 +33,13 @@ from typing import TYPE_CHECKING, Any
 import numpy as np
 
 from nixorb.asr.base import (
-    CALIBRATION_SECONDS,
-    CHUNK_DURATION,
     MAX_RECORDING_DURATION,
     MAX_SILENCE_THRESHOLD,
     SAMPLE_RATE,
     SILENCE_TIMEOUT,
 )
 from nixorb.asr.base import sensitivity_to_threshold as _sensitivity_to_threshold
+from nixorb.asr.vad import BLOCK_SECONDS, SpeechDetector
 from nixorb.core.event_bus import Event, bus
 from nixorb.utils.audio import describe_devices, resolve_input_device
 
@@ -261,17 +260,15 @@ class HFASREngine:
             resolved.index, resolved.name, resolved.reason, self._streaming,
         )
 
-        chunk_samples = int(SAMPLE_RATE * CHUNK_DURATION)
-        silence_samples = int(SAMPLE_RATE * SILENCE_TIMEOUT)
+        chunk_samples = int(SAMPLE_RATE * BLOCK_SECONDS)
         max_samples = int(SAMPLE_RATE * MAX_RECORDING_DURATION)
         partial_interval_samples = max(chunk_samples, int(SAMPLE_RATE * self._chunk_seconds))
 
-        silence_counter = 0
         total_samples = 0
         samples_since_partial = 0
-        has_speech = False
-        peak_rms = 0.0
-        threshold = self._base_threshold
+        detector = SpeechDetector(
+            self._base_threshold, SILENCE_TIMEOUT, MAX_SILENCE_THRESHOLD * 2
+        )
 
         try:
             import sounddevice as sd
@@ -283,10 +280,6 @@ class HFASREngine:
                 device=resolved.index,
                 blocksize=chunk_samples,
             ) as stream:
-                calib_samples_needed = int(SAMPLE_RATE * CALIBRATION_SECONDS)
-                calib_samples_seen = 0
-                calib_rms_values: list[float] = []
-
                 while self._recording and total_samples < max_samples:
                     chunk, _ = stream.read(chunk_samples)
                     chunk = chunk.flatten()
@@ -295,33 +288,13 @@ class HFASREngine:
                     total_samples += len(chunk)
                     samples_since_partial += len(chunk)
 
-                    rms = float(np.sqrt(np.mean(chunk**2)))
-                    peak_rms = max(peak_rms, rms)
-
-                    if calib_samples_seen < calib_samples_needed:
-                        calib_rms_values.append(rms)
-                        calib_samples_seen += len(chunk)
-                        if calib_samples_seen >= calib_samples_needed:
-                            noise_floor = float(np.mean(calib_rms_values))
-                            adaptive = noise_floor * 2.5
-                            if adaptive > threshold:
-                                threshold = min(adaptive, MAX_SILENCE_THRESHOLD * 2)
-                        continue
-
-                    if rms > threshold:
-                        has_speech = True
-                        silence_counter = 0
-                    elif has_speech:
-                        silence_counter += len(chunk)
-
-                    level = min(1.0, rms / threshold)
                     bus.emit_sync(
-                        Event.MIC_LEVEL, data={"level": float(level)},
+                        Event.MIC_LEVEL, data={"level": detector.feed(chunk)},
                         source="HFASREngine",
                     )
 
                     if (
-                        self._streaming and has_speech
+                        self._streaming and detector.heard
                         and samples_since_partial >= partial_interval_samples
                     ):
                         samples_since_partial = 0
@@ -329,15 +302,15 @@ class HFASREngine:
                             snapshot = np.concatenate(self._audio_buffer)
                         self._emit_partial(snapshot)
 
-                    if has_speech and silence_counter >= silence_samples:
+                    if detector.finished:
                         log.info("ASR: silence detected, stopping recording")
                         break
 
-            if not has_speech:
+            if not detector.heard:
                 log.info(
                     "ASR: no speech detected (peak input level %.4f, "
                     "threshold %.4f, device '%s')",
-                    peak_rms, threshold, resolved.name,
+                    detector.peak, detector.threshold, resolved.name,
                 )
                 return None
 
